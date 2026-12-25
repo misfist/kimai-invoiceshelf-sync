@@ -5,8 +5,6 @@
  * @package HarvestInvoiceShelfMigration
  */
 
-const LINE_PREVIEW_LENGTH = 70;
-
 /**
  * Picks the invoices to import: not drafts, and inside the --from and --invoice options.
  *
@@ -160,20 +158,42 @@ function assert_expected_currency( array $client ): void {
 }
 
 /**
- * Shortens a line description for display.
+ * Picks the contact to save on a customer.
+ *
+ * Works back from the client's newest invoice until a message went to one of the
+ * client's contacts. When none did, the client's first contact is used.
  *
  * @since 1.0.0
  *
- * @param string $text The description.
- * @return string
+ * @param int   $client_id The Harvest client id.
+ * @param array $contacts  The client's contacts.
+ * @param array $invoices  All Harvest invoices.
+ * @return array|null Null when the client has no contacts.
  */
-function preview( string $text ): string {
-	$short = mb_strimwidth( $text, 0, LINE_PREVIEW_LENGTH, '...' );
-	return $short;
+function choose_invoice_contact( int $client_id, array $contacts, array $invoices ): ?array {
+	if ( count( $contacts ) < 2 ) {
+		return $contacts[0] ?? null;
+	}
+
+	usort( $invoices, 'compare_invoices' );
+
+	foreach ( array_reverse( $invoices ) as $invoice ) {
+		if ( $client_id !== $invoice['client']['id'] || INVOICE_STATE_DRAFT === $invoice['state'] ) {
+			continue;
+		}
+
+		$contact = find_recipient_contact( harvest_get_invoice_messages( $invoice['id'] ), $contacts );
+
+		if ( null !== $contact ) {
+			return $contact;
+		}
+	}
+
+	return $contacts[0];
 }
 
 /**
- * Prints client problems: other currencies, and contact choices.
+ * Prints client problems: other currencies, and missing contacts.
  *
  * @since 1.0.0
  *
@@ -185,17 +205,11 @@ function report_clients( array $clients, array $contacts ): void {
 	out( '--- Clients: ' . count( $clients ) );
 
 	foreach ( $clients as $client ) {
-		$client_contacts = $contacts[ $client['id'] ] ?? array();
-		$recipients      = count_invoice_contacts( $client_contacts );
-
 		if ( EXPECTED_CURRENCY !== $client['currency'] ) {
 			out( '  ' . $client['name'] . ' is in ' . $client['currency'] . '.' );
 		}
-		if ( 0 === $recipients ) {
-			out( '  ' . $client['name'] . ' has no invoice contact, so no email.' );
-		}
-		if ( $recipients > 1 ) {
-			out( '  ' . $client['name'] . ' has ' . $recipients . ' invoice contacts. The first is used.' );
+		if ( ! isset( $contacts[ $client['id'] ] ) ) {
+			out( '  ' . $client['name'] . ' has no contacts, so no email.' );
 		}
 	}
 }
@@ -226,10 +240,7 @@ function report_invoices( array $all, array $selected ): void {
 }
 
 /**
- * Compares each invoice line with the time entries behind it.
- *
- * Counts how many lines match the summed hours or rounded_hours, so the
- * HARVEST_HOURS_FIELD setting can be chosen from evidence.
+ * Prints how many billed time entries will be linked to invoices.
  *
  * @since 1.0.0
  *
@@ -237,52 +248,75 @@ function report_invoices( array $all, array $selected ): void {
  * @param array $entries  All Harvest time entries.
  * @return void
  */
-function report_lines( array $invoices, array $entries ): void {
+function report_billing( array $invoices, array $entries ): void {
 	$by_invoice    = group_entries_by_invoice( $entries );
-	$matched_hours = 0;
-	$matched_round = 0;
-	$linked        = 0;
-	$neither       = array();
-	$unlinked      = array();
+	$entry_count   = 0;
+	$invoice_count = 0;
 
 	foreach ( $invoices as $invoice ) {
-		$groups = group_entries_by_project_task( $by_invoice[ $invoice['id'] ] ?? array() );
+		if ( ! isset( $by_invoice[ $invoice['id'] ] ) ) {
+			continue;
+		}
 
-		foreach ( $invoice['line_items'] as $line ) {
-			$group = find_group_for_line( $line, $groups );
+		$entry_count += count( $by_invoice[ $invoice['id'] ] );
+		$invoice_count++;
+	}
 
-			if ( null === $group ) {
-				$unlinked[] = $invoice['number'] . ': ' . preview( (string) $line['description'] );
-				continue;
-			}
+	out( 'Billed time entries to link: ' . $entry_count . ', across ' . $invoice_count . ' invoices.' );
+}
 
-			$linked++;
-			$quantity   = round( (float) $line['quantity'], 2 );
-			$by_hours   = round( sum_entry_hours( $group['entries'], 'hours' ), 2 );
-			$by_rounded = round( sum_entry_hours( $group['entries'], 'rounded_hours' ), 2 );
+/**
+ * Records the payments Harvest holds against a partly paid invoice.
+ *
+ * @since 1.0.0
+ *
+ * @param array $invoice     The Harvest invoice.
+ * @param int   $customer_id The InvoiceShelf customer id.
+ * @param int   $invoice_id  The InvoiceShelf invoice id.
+ * @return void
+ */
+function record_partial_payments( array $invoice, int $customer_id, int $invoice_id ): void {
+	foreach ( harvest_get_invoice_payments( $invoice['id'] ) as $index => $payment ) {
+		$number = $invoice['number'];
 
-			if ( $quantity === $by_hours ) {
-				$matched_hours++;
-			}
-			if ( $quantity === $by_rounded ) {
-				$matched_round++;
-			}
-			if ( $quantity !== $by_hours && $quantity !== $by_rounded ) {
-				$neither[] = $invoice['number'] . ': line ' . $quantity . ' h, entries ' . $by_hours . ' h / ' . $by_rounded . ' h';
-			}
+		if ( $index > 0 ) {
+			$number .= '-' . ( $index + 1 );
+		}
+
+		$amount  = dollars_to_cents( $payment['amount'] );
+		$payload = build_payment_payload( $number, $payment['paid_date'], $amount, $customer_id, $invoice_id );
+
+		invoiceshelf_create( '/payments', $payload );
+		out( 'Recorded payment ' . $number . ' for invoice ' . $invoice['number'] );
+	}
+}
+
+/**
+ * Writes off whatever is unpaid on a closed invoice with a credit note.
+ *
+ * @since 1.0.0
+ *
+ * @param array $invoice The Harvest invoice.
+ * @param array $record  The saved state for the invoice.
+ * @return void
+ */
+function write_off_unpaid( array $invoice, array $record ): void {
+	$total  = dollars_to_cents( $invoice['amount'] );
+	$unpaid = dollars_to_cents( $invoice['due_amount'] );
+	$items  = array();
+
+	if ( $unpaid < $total ) {
+		$items = build_credit_items( $invoice['line_items'], $record['item_ids'], $unpaid );
+
+		// An empty list would credit the whole invoice.
+		if ( array() === $items ) {
+			out( 'Invoice ' . $invoice['number'] . ': the unpaid amount is too small to credit.' );
+			return;
 		}
 	}
 
-	out( '--- Lines linked to time entries: ' . $linked );
-	out( 'Quantity equals summed hours: ' . $matched_hours . '. Equals summed rounded_hours: ' . $matched_round . '.' );
-	out( 'Lines matching neither: ' . count( $neither ) );
-	foreach ( $neither as $row ) {
-		out( '  ' . $row );
-	}
-	out( 'Lines with no time entries found (credits and products are expected here): ' . count( $unlinked ) );
-	foreach ( $unlinked as $row ) {
-		out( '  ' . $row );
-	}
+	invoiceshelf_write_off( $record['id'], WRITE_OFF_REASON, $items );
+	out( 'Wrote off invoice ' . $invoice['number'] );
 }
 
 /**
@@ -312,10 +346,10 @@ function extract_item_ids( array $response, array $payload ): array {
 }
 
 /**
- * Builds the rows for the billing confirm call: one per line that has time.
+ * Builds the rows for the billing confirm call.
  *
- * A line is skipped when no group of entries matches it, or when its group was
- * already used by an earlier line of the same invoice.
+ * Harvest records which invoice billed an entry but not which line, so all of an
+ * invoice's entries are filed under one of its lines.
  *
  * @since 1.0.0
  *
@@ -323,32 +357,26 @@ function extract_item_ids( array $response, array $payload ): array {
  * @param array $record  The saved state for the invoice.
  * @param array $entries Harvest entries billed on this invoice.
  * @param array $state   The saved state.
- * @return array
+ * @return array Empty when no time was billed on the invoice.
  */
 function build_confirm_items( array $invoice, array $record, array $entries, array $state ): array {
-	$groups = group_entries_by_project_task( $entries );
-	$used   = array();
-	$items  = array();
+	if ( array() === $entries ) {
+		return array();
+	}
 
-	foreach ( $invoice['line_items'] as $index => $line ) {
-		$group = find_group_for_line( $line, $groups );
+	$entry_ids = array();
 
-		if ( null === $group || isset( $used[ $group['key'] ] ) ) {
-			continue;
-		}
+	foreach ( $entries as $entry ) {
+		$entry_ids[] = lookup_id( $state, STATE_ENTRIES, $entry['id'], true, 'time entry' );
+	}
 
-		$used[ $group['key'] ] = true;
-		$entry_ids             = array();
-
-		foreach ( $group['entries'] as $entry ) {
-			$entry_ids[] = lookup_id( $state, STATE_ENTRIES, $entry['id'], true, 'time entry' );
-		}
-
-		$items[] = array(
+	$index = pick_billing_line( $invoice['line_items'] );
+	$items = array(
+		array(
 			'invoice_item_id' => $record['item_ids'][ $index ],
 			'entry_ids'       => $entry_ids,
-		);
-	}
+		),
+	);
 
 	return $items;
 }

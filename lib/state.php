@@ -8,11 +8,15 @@
  * @package HarvestInvoiceShelfMigration
  */
 
-const STATE_CUSTOMERS = 'customers';
-const STATE_PROJECTS  = 'projects';
-const STATE_TASKS     = 'tasks';
-const STATE_ENTRIES   = 'entries';
-const STATE_INVOICES  = 'invoices';
+const STATE_CUSTOMERS    = 'customers';
+const STATE_PROJECTS     = 'projects';
+const STATE_TASKS        = 'tasks';
+const STATE_ENTRIES      = 'entries';
+const STATE_INVOICES     = 'invoices';
+const STATE_KIMAI        = 'kimai_entries';
+const STATE_KIMAI_PUSHED = 'kimai_pushed';
+const STATE_KIMAI_HIDDEN = 'kimai_hidden';
+const STATE_KIMAI_STARTS = 'kimai_project_starts';
 
 /**
  * Returns the path of the state file.
@@ -35,11 +39,15 @@ function state_path(): string {
  */
 function state_load(): array {
 	$empty = array(
-		STATE_CUSTOMERS => array(),
-		STATE_PROJECTS  => array(),
-		STATE_TASKS     => array(),
-		STATE_ENTRIES   => array(),
-		STATE_INVOICES  => array(),
+		STATE_CUSTOMERS    => array(),
+		STATE_PROJECTS     => array(),
+		STATE_TASKS        => array(),
+		STATE_ENTRIES      => array(),
+		STATE_INVOICES     => array(),
+		STATE_KIMAI        => array(),
+		STATE_KIMAI_PUSHED => array(),
+		STATE_KIMAI_HIDDEN => array(),
+		STATE_KIMAI_STARTS => array(),
 	);
 
 	if ( ! file_exists( state_path() ) ) {

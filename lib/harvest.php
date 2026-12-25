@@ -72,9 +72,10 @@ function harvest_request( string $url ): array {
  *
  * @param string $path           The endpoint path, such as /clients.
  * @param string $collection_key The key that holds the list in the response.
+ * @param bool   $announce       Whether to print how many records were read.
  * @return array
  */
-function harvest_get_all( string $path, string $collection_key ): array {
+function harvest_get_all( string $path, string $collection_key, bool $announce = true ): array {
 	$url     = HARVEST_API_BASE . $path . '?per_page=' . HARVEST_PAGE_SIZE;
 	$records = array();
 
@@ -84,8 +85,25 @@ function harvest_get_all( string $path, string $collection_key ): array {
 		$url     = $page['links']['next'] ?? null;
 	}
 
-	out( 'Harvest ' . $path . ': ' . count( $records ) . ' records.' );
+	if ( $announce ) {
+		out( 'Harvest ' . $path . ': ' . count( $records ) . ' records.' );
+	}
+
 	return $records;
+}
+
+/**
+ * Reads the message history of one invoice, including who each message went to.
+ *
+ * @since 1.0.0
+ *
+ * @param int $invoice_id The Harvest invoice id.
+ * @return array
+ */
+function harvest_get_invoice_messages( int $invoice_id ): array {
+	$path     = '/invoices/' . $invoice_id . '/messages';
+	$messages = harvest_get_all( $path, 'invoice_messages', false );
+	return $messages;
 }
 
 /**
@@ -134,6 +152,20 @@ function harvest_get_projects(): array {
 function harvest_get_invoices(): array {
 	$invoices = harvest_get_all( '/invoices', 'invoices' );
 	return $invoices;
+}
+
+/**
+ * Reads the payments recorded against one invoice.
+ *
+ * @since 1.0.0
+ *
+ * @param int $invoice_id The Harvest invoice id.
+ * @return array
+ */
+function harvest_get_invoice_payments( int $invoice_id ): array {
+	$path     = '/invoices/' . $invoice_id . '/payments';
+	$payments = harvest_get_all( $path, 'invoice_payments', false );
+	return $payments;
 }
 
 /**

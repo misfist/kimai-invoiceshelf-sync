@@ -8,8 +8,8 @@
  */
 
 /**
- * Reads Harvest only and prints what the import would do, plus the checks that
- * decide which hours field to use. Never writes anywhere.
+ * Reads Harvest only and prints what the import would do, with any problems
+ * found. Never writes anywhere.
  *
  * @since 1.0.0
  *
@@ -27,7 +27,7 @@ function step_report( array $context ): void {
 	report_clients( $clients, $contacts );
 	report_invoices( $all, $invoices );
 	out( 'Time entries to import: ' . count( $chosen ) . ' of ' . count( $entries ) . '.' );
-	report_lines( $invoices, $entries );
+	report_billing( $invoices, $entries );
 }
 
 /**
@@ -42,6 +42,7 @@ function step_customers( array $context ): void {
 	$state     = state_load();
 	$clients   = harvest_get_clients();
 	$by_client = group_contacts_by_client( harvest_get_contacts() );
+	$invoices  = harvest_get_invoices();
 
 	foreach ( $clients as $client ) {
 		$key = (string) $client['id'];
@@ -53,7 +54,7 @@ function step_customers( array $context ): void {
 
 		assert_expected_currency( $client );
 
-		$contact = pick_invoice_contact( $by_client[ $client['id'] ] ?? array() );
+		$contact = choose_invoice_contact( $client['id'], $by_client[ $client['id'] ] ?? array(), $invoices );
 		$payload = build_customer_payload( $client, $contact );
 
 		if ( ! $context['execute'] ) {
@@ -115,7 +116,8 @@ function step_tasks( array $context ): void {
 	$state    = state_load();
 	$invoices = select_invoices( harvest_get_invoices(), $context );
 	$entries  = select_entries( harvest_get_time_entries(), $invoices, $context );
-	$groups   = group_entries_by_project_task( $entries );
+	$groups    = group_entries_by_project_task( $entries );
+	$status_id = invoiceshelf_find_task_status( IMPORTED_TASK_STATUS );
 
 	foreach ( $groups as $key => $group ) {
 		if ( isset( $state[ STATE_TASKS ][ $key ] ) ) {
@@ -125,7 +127,7 @@ function step_tasks( array $context ): void {
 		$entry       = $group['entries'][0];
 		$project_id  = lookup_id( $state, STATE_PROJECTS, $entry['project']['id'], $context['execute'], 'project' );
 		$customer_id = lookup_id( $state, STATE_CUSTOMERS, $entry['client']['id'], $context['execute'], 'customer' );
-		$payload     = build_task_payload( $entry, $project_id, $customer_id );
+		$payload     = build_task_payload( $entry, $project_id, $customer_id, $status_id );
 
 		if ( ! $context['execute'] ) {
 			out( 'Would create task: ' . json_encode( $payload ) );
@@ -171,15 +173,14 @@ function step_entries( array $context ): void {
 
 		$response                       = invoiceshelf_create( '/tasks-projects/time-entries', $payload );
 		$state[ STATE_ENTRIES ][ $key ] = response_id( $response );
+		state_save( $state );
 		$created++;
 
 		if ( 0 === $created % 50 ) {
-			state_save( $state );
 			out( 'Created ' . $created . ' time entries so far.' );
 		}
 	}
 
-	state_save( $state );
 	out( ( $context['execute'] ? 'Created ' : 'Would create ' ) . $created . ' time entries.' );
 }
 
@@ -229,15 +230,22 @@ function step_invoices( array $context ): void {
 		}
 
 		if ( INVOICE_STATE_PAID === $invoice['state'] && ! $record['paid'] ) {
-			invoiceshelf_create( '/payments', build_payment_payload( $invoice, $customer_id, $record['id'] ) );
+			$payload = build_payment_payload( $invoice['number'], $invoice['paid_date'], dollars_to_cents( $invoice['amount'] ), $customer_id, $record['id'] );
+			invoiceshelf_create( '/payments', $payload );
 			$record['paid'] = true;
 			out( 'Recorded payment for invoice ' . $invoice['number'] );
 		}
 
 		if ( INVOICE_STATE_CLOSED === $invoice['state'] && ! $record['written_off'] ) {
-			invoiceshelf_write_off( $record['id'], WRITE_OFF_REASON );
+			if ( ! $record['paid'] ) {
+				record_partial_payments( $invoice, $customer_id, $record['id'] );
+				$record['paid']                  = true;
+				$state[ STATE_INVOICES ][ $key ] = $record;
+				state_save( $state );
+			}
+
+			write_off_unpaid( $invoice, $record );
 			$record['written_off'] = true;
-			out( 'Wrote off invoice ' . $invoice['number'] );
 		}
 
 		$state[ STATE_INVOICES ][ $key ] = $record;
@@ -246,7 +254,7 @@ function step_invoices( array $context ): void {
 }
 
 /**
- * Links each invoice line to its time entries so the time shows as invoiced.
+ * Links each invoice to its time entries so the time shows as invoiced.
  *
  * Run this after the invoices and time entries exist.
  *
@@ -280,13 +288,13 @@ function step_confirm( array $context ): void {
 		}
 
 		if ( ! $context['execute'] ) {
-			out( 'Would link ' . count( $items ) . ' lines of invoice ' . $invoice['number'] . ' to time entries.' );
+			out( 'Would link ' . count( $items[0]['entry_ids'] ) . ' time entries to invoice ' . $invoice['number'] . '.' );
 			continue;
 		}
 
 		invoiceshelf_confirm_billing( $record['id'], $items );
 		$state[ STATE_INVOICES ][ $key ]['confirmed'] = true;
 		state_save( $state );
-		out( 'Linked ' . count( $items ) . ' lines of invoice ' . $invoice['number'] . '.' );
+		out( 'Linked ' . count( $items[0]['entry_ids'] ) . ' time entries to invoice ' . $invoice['number'] . '.' );
 	}
 }

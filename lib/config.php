@@ -15,6 +15,8 @@ const ENV_INVOICESHELF_URL     = 'INVOICESHELF_URL';
 const ENV_INVOICESHELF_TOKEN   = 'INVOICESHELF_TOKEN';
 const ENV_INVOICESHELF_COMPANY = 'INVOICESHELF_COMPANY_ID';
 const ENV_TEMPLATE_NAME        = 'INVOICESHELF_TEMPLATE_NAME';
+const ENV_KIMAI_URL            = 'KIMAI_URL';
+const ENV_KIMAI_TOKEN          = 'KIMAI_TOKEN';
 
 /**
  * Loads the .env file from the project root.

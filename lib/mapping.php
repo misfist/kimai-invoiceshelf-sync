@@ -11,7 +11,6 @@ const INVOICE_STATE_DRAFT     = 'draft';
 const INVOICE_STATE_OPEN      = 'open';
 const INVOICE_STATE_PAID      = 'paid';
 const INVOICE_STATE_CLOSED    = 'closed';
-const RECIPIENT_STATUS_NONE   = 'none';
 const SUBJECT_FIELD_SLUG      = 'CUSTOM_INVOICE_SUBJECT';
 const WRITE_OFF_REASON        = 'Written off';
 const PROJECT_IDENTIFIER_MAX  = 32;
@@ -101,17 +100,27 @@ function group_contacts_by_client( array $contacts ): array {
 }
 
 /**
- * Picks the contact that receives invoices: the first one not marked "none".
+ * Finds the client contact who received the latest of an invoice's messages.
+ *
+ * Recipients who are not one of the client's contacts, such as a copy sent to
+ * yourself, are passed over.
  *
  * @since 1.0.0
  *
- * @param array $contacts One client's contacts.
+ * @param array $messages One invoice's messages.
+ * @param array $contacts The client's contacts.
  * @return array|null
  */
-function pick_invoice_contact( array $contacts ): ?array {
-	foreach ( $contacts as $contact ) {
-		if ( RECIPIENT_STATUS_NONE !== $contact['invoice_recipient_status'] ) {
-			return $contact;
+function find_recipient_contact( array $messages, array $contacts ): ?array {
+	usort( $messages, 'compare_messages_newest_first' );
+
+	foreach ( $messages as $message ) {
+		foreach ( $message['recipients'] ?? array() as $recipient ) {
+			$contact = find_contact_by_email( (string) $recipient['email'], $contacts );
+
+			if ( null !== $contact ) {
+				return $contact;
+			}
 		}
 	}
 
@@ -119,23 +128,40 @@ function pick_invoice_contact( array $contacts ): ?array {
 }
 
 /**
- * Counts the contacts that receive invoices.
+ * Orders invoice messages from newest to oldest.
  *
  * @since 1.0.0
  *
- * @param array $contacts One client's contacts.
+ * @param array $left  A Harvest invoice message.
+ * @param array $right A Harvest invoice message.
  * @return int
  */
-function count_invoice_contacts( array $contacts ): int {
-	$count = 0;
+function compare_messages_newest_first( array $left, array $right ): int {
+	$result = $right['created_at'] <=> $left['created_at'];
+	return $result;
+}
+
+/**
+ * Finds the contact with an email address, ignoring letter case.
+ *
+ * @since 1.0.0
+ *
+ * @param string $email    The email address.
+ * @param array  $contacts The client's contacts.
+ * @return array|null
+ */
+function find_contact_by_email( string $email, array $contacts ): ?array {
+	if ( '' === $email ) {
+		return null;
+	}
 
 	foreach ( $contacts as $contact ) {
-		if ( RECIPIENT_STATUS_NONE !== $contact['invoice_recipient_status'] ) {
-			$count++;
+		if ( 0 === strcasecmp( $email, (string) $contact['email'] ) ) {
+			return $contact;
 		}
 	}
 
-	return $count;
+	return null;
 }
 
 /**
@@ -189,6 +215,9 @@ function build_project_payload( array $project, int $customer_id ): array {
 	if ( null !== ( $project['hourly_rate'] ?? null ) ) {
 		$payload['default_rate'] = dollars_to_cents( $project['hourly_rate'] );
 	}
+	if ( '' !== (string) ( $project['colour'] ?? '' ) ) {
+		$payload['colour'] = strtolower( $project['colour'] );
+	}
 
 	return $payload;
 }
@@ -201,13 +230,16 @@ function build_project_payload( array $project, int $customer_id ): array {
  * @param array $entry       A Harvest time entry that uses the task.
  * @param int   $project_id  The InvoiceShelf project id.
  * @param int   $customer_id The InvoiceShelf customer id.
+ * @param int   $status_id   The InvoiceShelf task status id.
  * @return array
  */
-function build_task_payload( array $entry, int $project_id, int $customer_id ): array {
+function build_task_payload( array $entry, int $project_id, int $customer_id, int $status_id ): array {
 	$payload = array(
-		'name'        => $entry['task']['name'],
-		'project_id'  => $project_id,
-		'customer_id' => $customer_id,
+		'name'           => $entry['task']['name'],
+		'project_id'     => $project_id,
+		'customer_id'    => $customer_id,
+		'task_status_id' => $status_id,
+		'billable'       => (bool) $entry['task_assignment']['billable'],
 	);
 
 	return $payload;
@@ -223,11 +255,21 @@ function build_task_payload( array $entry, int $project_id, int $customer_id ): 
  * @return array
  */
 function build_time_entry_payload( array $entry, int $task_id ): array {
+	$hours       = entry_hours( $entry );
+	$description = $entry['notes'];
+
+	// InvoiceShelf refuses negative time, so an adjustment is kept as a note.
+	if ( $hours < 0 ) {
+		$adjustment  = 'Harvest adjustment: ' . $hours . ' hours';
+		$description = trim( $adjustment . "\n" . $description );
+		$hours       = 0;
+	}
+
 	$payload = array(
 		'task_id'          => $task_id,
 		'started_at'       => $entry['spent_date'],
-		'duration_minutes' => hours_to_minutes( entry_hours( $entry ) ),
-		'description'      => $entry['notes'],
+		'duration_minutes' => hours_to_minutes( $hours ),
+		'description'      => $description,
 		'billable'         => (bool) $entry['billable'],
 	);
 
@@ -236,6 +278,28 @@ function build_time_entry_payload( array $entry, int $task_id ): array {
 	}
 
 	return $payload;
+}
+
+/**
+ * Names an invoice line. InvoiceShelf requires a name, so a line without a
+ * description takes the invoice subject, or failing that the line's kind.
+ *
+ * @since 1.0.0
+ *
+ * @param array $line    A Harvest invoice line.
+ * @param array $invoice The Harvest invoice.
+ * @return string
+ */
+function line_name( array $line, array $invoice ): string {
+	if ( '' !== trim( (string) $line['description'] ) ) {
+		return $line['description'];
+	}
+
+	if ( '' !== trim( (string) $invoice['subject'] ) ) {
+		return $invoice['subject'];
+	}
+
+	return $line['kind'];
 }
 
 /**
@@ -255,7 +319,7 @@ function build_invoice_payload( array $invoice, int $customer_id ): array {
 
 	foreach ( $invoice['line_items'] as $line ) {
 		$items[] = array(
-			'name'          => $line['description'],
+			'name'          => line_name( $line, $invoice ),
 			'quantity'      => (float) $line['quantity'],
 			'price'         => dollars_to_cents( $line['unit_price'] ),
 			'discount_type' => 'fixed',
@@ -293,23 +357,24 @@ function build_invoice_payload( array $invoice, int $customer_id ): array {
 }
 
 /**
- * Builds the body for a payment that covers a whole invoice.
+ * Builds the body for a payment against one invoice.
  *
  * @since 1.0.0
  *
- * @param array $invoice     A paid Harvest invoice.
- * @param int   $customer_id The InvoiceShelf customer id.
- * @param int   $invoice_id  The InvoiceShelf invoice id.
+ * @param string $number      The payment number.
+ * @param string $date        The date paid, as YYYY-MM-DD.
+ * @param int    $amount      The amount in cents.
+ * @param int    $customer_id The InvoiceShelf customer id.
+ * @param int    $invoice_id  The InvoiceShelf invoice id.
  * @return array
  */
-function build_payment_payload( array $invoice, int $customer_id, int $invoice_id ): array {
-	$amount = dollars_to_cents( $invoice['amount'] );
-
+function build_payment_payload( string $number, string $date, int $amount, int $customer_id, int $invoice_id ): array {
 	$payload = array(
-		'payment_date'   => $invoice['paid_date'],
+		'payment_date'   => $date,
 		'customer_id'    => $customer_id,
 		'amount'         => $amount,
-		'payment_number' => $invoice['number'],
+		'exchange_rate'  => 1,
+		'payment_number' => $number,
 		'allocations'    => array(
 			array(
 				'invoice_id' => $invoice_id,
@@ -319,6 +384,49 @@ function build_payment_payload( array $invoice, int $customer_id, int $invoice_i
 	);
 
 	return $payload;
+}
+
+/**
+ * Works out which line quantities to credit to write off part of an invoice.
+ *
+ * InvoiceShelf credits quantities to two decimals, not amounts, and refuses a
+ * credit larger than the unpaid balance. So the credit is rounded down and may
+ * leave a few cents unpaid.
+ *
+ * @since 1.0.0
+ *
+ * @param array $lines    The Harvest invoice lines.
+ * @param array $item_ids The InvoiceShelf line ids, in the same order.
+ * @param int   $unpaid   The unpaid amount in cents.
+ * @return array Rows of id and quantity.
+ */
+function build_credit_items( array $lines, array $item_ids, int $unpaid ): array {
+	$items     = array();
+	$remaining = $unpaid;
+
+	foreach ( $lines as $index => $line ) {
+		$price = dollars_to_cents( $line['unit_price'] );
+
+		if ( $price <= 0 ) {
+			continue;
+		}
+
+		$line_hundredths   = (int) round( (float) $line['quantity'] * 100 );
+		$wanted_hundredths = intdiv( $remaining * 100, $price );
+		$hundredths        = min( $line_hundredths, $wanted_hundredths );
+
+		if ( $hundredths <= 0 ) {
+			continue;
+		}
+
+		$items[]    = array(
+			'id'       => $item_ids[ $index ],
+			'quantity' => $hundredths / 100,
+		);
+		$remaining -= (int) round( $price * $hundredths / 100 );
+	}
+
+	return $items;
 }
 
 /**
@@ -359,7 +467,7 @@ function invoice_warnings( array $invoice ): array {
  * @since 1.0.0
  *
  * @param array $entries Harvest time entries.
- * @return array Key "projectId:taskId" => project code, task name and entries.
+ * @return array Key "projectId:taskId" => task name and entries.
  */
 function group_entries_by_project_task( array $entries ): array {
 	$groups = array();
@@ -369,10 +477,8 @@ function group_entries_by_project_task( array $entries ): array {
 
 		if ( ! isset( $groups[ $key ] ) ) {
 			$groups[ $key ] = array(
-				'key'          => $key,
-				'project_code' => (string) ( $entry['project']['code'] ?? '' ),
-				'task_name'    => $entry['task']['name'],
-				'entries'      => array(),
+				'task_name' => $entry['task']['name'],
+				'entries'   => array(),
 			);
 		}
 
@@ -396,54 +502,20 @@ function task_key( array $entry ): string {
 }
 
 /**
- * Finds the one group of time entries that an invoice line was built from.
- *
- * Harvest writes lines like "[CODE] Project: Task (date range)", so a group
- * matches when the line holds its project code and ": Task name". A line that
- * matches no group, or more than one, returns null.
+ * Picks the invoice line that an invoice's time entries are filed under: the
+ * first line that charges money, so credits are avoided.
  *
  * @since 1.0.0
  *
- * @param array $line   A Harvest invoice line.
- * @param array $groups Output of group_entries_by_project_task().
- * @return array|null
+ * @param array $lines The Harvest invoice lines.
+ * @return int The position of the line.
  */
-function find_group_for_line( array $line, array $groups ): ?array {
-	$description = (string) $line['description'];
-	$matches     = array();
-
-	foreach ( $groups as $group ) {
-		$has_code = '' === $group['project_code'] || str_contains( $description, '[' . $group['project_code'] . ']' );
-		$has_task = str_contains( $description, ': ' . $group['task_name'] . ' (' )
-			|| str_ends_with( $description, ': ' . $group['task_name'] );
-
-		if ( $has_code && $has_task ) {
-			$matches[] = $group;
+function pick_billing_line( array $lines ): int {
+	foreach ( $lines as $index => $line ) {
+		if ( (float) $line['quantity'] * (float) $line['unit_price'] > 0 ) {
+			return $index;
 		}
 	}
 
-	if ( 1 !== count( $matches ) ) {
-		return null;
-	}
-
-	return $matches[0];
-}
-
-/**
- * Adds up one hours field across a list of entries.
- *
- * @since 1.0.0
- *
- * @param array  $entries Harvest time entries.
- * @param string $field   hours or rounded_hours.
- * @return float
- */
-function sum_entry_hours( array $entries, string $field ): float {
-	$total = 0.0;
-
-	foreach ( $entries as $entry ) {
-		$total += (float) $entry[ $field ];
-	}
-
-	return $total;
+	return 0;
 }

@@ -7,12 +7,18 @@
 
 use GuzzleHttp\Client;
 
-const INVOICESHELF_API_PATH = '/api/v1';
+const INVOICESHELF_API_PATH     = '/api/v1';
+const INVOICESHELF_MAX_RETRIES  = 5;
+const INVOICESHELF_RETRY_WAIT   = 60;
+const INVOICESHELF_HTTP_LIMITED = 429;
+const INVOICESHELF_LIST_LIMIT   = 500;
+const IMPORTED_TASK_STATUS      = 'Archived';
 
 /**
  * Sends one request to InvoiceShelf and returns the decoded JSON.
  *
- * Any answer other than a success stops the script with InvoiceShelf's message.
+ * Waits and tries again when InvoiceShelf says there were too many requests. Any
+ * other answer than a success stops the script with InvoiceShelf's message.
  *
  * @since 1.0.0
  *
@@ -44,19 +50,54 @@ function invoiceshelf_request( string $method, string $path, array $body = array
 		$options['json'] = $body;
 	}
 
-	$response = $client->request( $method, $url, $options );
-	$status   = $response->getStatusCode();
+	for ( $attempt = 1; $attempt <= INVOICESHELF_MAX_RETRIES; $attempt++ ) {
+		$response = $client->request( $method, $url, $options );
+		$status   = $response->getStatusCode();
 
-	if ( $status < 200 || $status >= 300 ) {
-		fail( __FUNCTION__, 'InvoiceShelf answered ' . $status . ' for ' . $method . ' ' . $path . ': ' . $response->getBody() );
+		if ( INVOICESHELF_HTTP_LIMITED === $status ) {
+			$wait = (int) ( $response->getHeaderLine( 'Retry-After' ) ?: INVOICESHELF_RETRY_WAIT );
+			out( 'InvoiceShelf request limit reached. Waiting ' . $wait . ' seconds.' );
+			sleep( $wait );
+			continue;
+		}
+
+		if ( $status < 200 || $status >= 300 ) {
+			fail( __FUNCTION__, 'InvoiceShelf answered ' . $status . ' for ' . $method . ' ' . $path . ': ' . $response->getBody() );
+		}
+
+		$decoded = json_decode( (string) $response->getBody(), true );
+		if ( ! is_array( $decoded ) ) {
+			$decoded = array();
+		}
+
+		return $decoded;
 	}
 
-	$decoded = json_decode( (string) $response->getBody(), true );
-	if ( ! is_array( $decoded ) ) {
-		$decoded = array();
-	}
+	fail( __FUNCTION__, 'InvoiceShelf kept refusing the request after ' . INVOICESHELF_MAX_RETRIES . ' tries: ' . $method . ' ' . $path );
+}
 
-	return $decoded;
+/**
+ * Reads every page of one InvoiceShelf list.
+ *
+ * @since 1.0.0
+ *
+ * @param string $path Collection path, with or without a query string.
+ * @return array
+ */
+function invoiceshelf_get_all( string $path ): array {
+	$separator = str_contains( $path, '?' ) ? '&' : '?';
+	$records   = array();
+	$page      = 1;
+
+	do {
+		$query     = $separator . 'limit=' . INVOICESHELF_LIST_LIMIT . '&page=' . $page;
+		$response  = invoiceshelf_request( 'GET', $path . $query );
+		$records   = array_merge( $records, $response['data'] ?? array() );
+		$last_page = (int) ( $response['meta']['last_page'] ?? 1 );
+		$page++;
+	} while ( $page <= $last_page );
+
+	return $records;
 }
 
 /**
@@ -91,6 +132,30 @@ function response_id( array $response ): int {
 }
 
 /**
+ * Finds a task status by name, ignoring letter case.
+ *
+ * Stops when there is no such status, because it has to be created in
+ * InvoiceShelf first.
+ *
+ * @since 1.0.0
+ *
+ * @param string $name The status name.
+ * @return int The status id.
+ */
+function invoiceshelf_find_task_status( string $name ): int {
+	$response = invoiceshelf_request( 'GET', '/tasks-projects/task-statuses' );
+
+	foreach ( $response['data'] ?? array() as $status ) {
+		if ( 0 === strcasecmp( $name, $status['name'] ) ) {
+			$id = (int) $status['id'];
+			return $id;
+		}
+	}
+
+	fail( __FUNCTION__, 'InvoiceShelf has no task status named "' . $name . '". Create it first.' );
+}
+
+/**
  * Marks an invoice as sent. Does not send email.
  *
  * @since 1.0.0
@@ -103,16 +168,23 @@ function invoiceshelf_mark_sent( int $invoice_id ): void {
 }
 
 /**
- * Creates a credit note that reverses the whole invoice.
+ * Creates a credit note for an invoice.
  *
  * @since 1.0.0
  *
  * @param int    $invoice_id The InvoiceShelf invoice id.
  * @param string $reason     The reason stored on the credit note.
+ * @param array  $items      Rows of line id and quantity. Empty credits the whole invoice.
  * @return void
  */
-function invoiceshelf_write_off( int $invoice_id, string $reason ): void {
-	invoiceshelf_request( 'POST', '/invoices/' . $invoice_id . '/credit-note', array( 'reason' => $reason ) );
+function invoiceshelf_write_off( int $invoice_id, string $reason, array $items = array() ): void {
+	$payload = array( 'reason' => $reason );
+
+	if ( array() !== $items ) {
+		$payload['items'] = $items;
+	}
+
+	invoiceshelf_request( 'POST', '/invoices/' . $invoice_id . '/credit-note', $payload );
 }
 
 /**

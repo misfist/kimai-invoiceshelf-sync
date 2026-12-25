@@ -1,3 +1,5 @@
 .env
 /vendor/
 /state/
+/kimai-invoices/
+*.txt
