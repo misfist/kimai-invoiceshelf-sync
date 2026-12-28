@@ -12,6 +12,7 @@ const KIMAI_WALL_CLOCK_LENGTH = 19; // The length of YYYY-MM-DDTHH:MM:SS.
 const KIMAI_WALL_CLOCK_ZONE   = '+00:00';
 
 const KIMAI_USER_RATE_PREFERENCE = 'hourly_rate';
+const KIMAI_VISIBILITY_VISIBLE   = 1;
 
 /**
  * Creates InvoiceShelf time entries from Kimai timesheets.
@@ -39,6 +40,8 @@ function step_kimai( array $context ): void {
 	$status_id  = invoiceshelf_find_task_status( IMPORTED_TASK_STATUS );
 	$created    = 0;
 	$minutes    = 0;
+
+	create_missing_kimai_projects( $records, $context['execute'] );
 
 	foreach ( $timesheets as $timesheet ) {
 		$key = (string) $timesheet['id'];
@@ -90,40 +93,16 @@ function step_kimai( array $context ): void {
  * @return array|null Null when a name matches more than one record.
  */
 function find_or_create_task( array &$records, array $timesheet, int $status_id, bool $execute ): ?array {
-	$kimai_customer = $timesheet['project']['customer'];
-	$customers      = records_named( $records['customers'], $kimai_customer['name'] );
+	$customer = find_or_create_customer( $records, $timesheet['project']['customer'], $execute );
 
-	if ( count( $customers ) > 1 ) {
+	if ( null === $customer ) {
 		return null;
 	}
 
-	if ( array() === $customers ) {
-		assert_expected_currency( $kimai_customer );
-		$customer = create_shelf_record( $records['customers'], '/customers', build_customer_payload( $kimai_customer, null ), $execute );
-	} else {
-		$customer = $customers[0];
-	}
+	$project = find_or_create_project( $records, $timesheet['project'], $customer, $execute );
 
-	$projects = records_named( filter_by( $records['projects'], 'customer_id', (int) $customer['id'] ), $timesheet['project']['name'] );
-
-	if ( count( $projects ) > 1 ) {
+	if ( null === $project ) {
 		return null;
-	}
-
-	if ( array() === $projects ) {
-		$project_payload = build_project_payload(
-			array(
-				'name'        => $timesheet['project']['name'],
-				'code'        => $timesheet['project']['number'] ?? '',
-				'colour'      => $timesheet['project']['color'] ?? '',
-				'hourly_rate' => kimai_default_hourly_rate( $timesheet['project'] ),
-				'is_active'   => true,
-			),
-			(int) $customer['id']
-		);
-		$project         = create_shelf_record( $records['projects'], '/tasks-projects/projects', $project_payload, $execute );
-	} else {
-		$project = $projects[0];
 	}
 
 	$tasks = records_named( filter_by( $records['tasks'], 'project_id', (int) $project['id'] ), $timesheet['activity']['name'] );
@@ -140,6 +119,132 @@ function find_or_create_task( array &$records, array $timesheet, int $status_id,
 	}
 
 	return $task;
+}
+
+/**
+ * Creates every visible Kimai project that InvoiceShelf does not have yet.
+ *
+ * A project is created whether or not it has time, so it can be invoiced from an
+ * estimate. Its customer is created too when that is missing. Hidden customers
+ * and projects are left out. Tasks are created later, when time arrives.
+ *
+ * @since 1.0.0
+ *
+ * @param array $records InvoiceShelf customers, projects and tasks, which grow as records are created.
+ * @param bool  $execute Whether to write.
+ * @return void
+ */
+function create_missing_kimai_projects( array &$records, bool $execute ): void {
+	$visible_filter  = array( 'visible' => KIMAI_VISIBILITY_VISIBLE );
+	$kimai_customers = array_column( kimai_read( KIMAI_CUSTOMERS_PATH, $visible_filter ), null, 'id' );
+	$kimai_projects  = kimai_read( KIMAI_PROJECTS_PATH, array_merge( $visible_filter, array( 'ignoreDates' => 1 ) ) );
+
+	foreach ( $kimai_projects as $kimai_project ) {
+		$kimai_customer = $kimai_customers[ (int) $kimai_project['customer'] ] ?? null;
+
+		if ( null === $kimai_customer ) {
+			continue;
+		}
+
+		$customers = records_named( $records['customers'], $kimai_customer['name'] );
+
+		if ( count( $customers ) > 1 ) {
+			out( 'SKIPPED, more than one customer named "' . $kimai_customer['name'] . '" in InvoiceShelf.' );
+			continue;
+		}
+
+		if ( array() !== $customers ) {
+			$existing = records_named( filter_by( $records['projects'], 'customer_id', (int) $customers[0]['id'] ), $kimai_project['name'] );
+
+			if ( array() !== $existing ) {
+				continue;
+			}
+		}
+
+		$customer = find_or_create_customer( $records, $kimai_customer, $execute );
+
+		if ( null !== $customer ) {
+			find_or_create_project( $records, $kimai_project, $customer, $execute );
+		}
+	}
+}
+
+/**
+ * Finds the InvoiceShelf customer for a Kimai customer, creating it when missing.
+ *
+ * @since 1.0.0
+ *
+ * @param array $records        InvoiceShelf customers, projects and tasks.
+ * @param array $kimai_customer A Kimai customer.
+ * @param bool  $execute        Whether to write.
+ * @return array|null Null when the name matches more than one customer.
+ */
+function find_or_create_customer( array &$records, array $kimai_customer, bool $execute ): ?array {
+	$customers = records_named( $records['customers'], $kimai_customer['name'] );
+
+	if ( count( $customers ) > 1 ) {
+		return null;
+	}
+
+	if ( array() !== $customers ) {
+		return $customers[0];
+	}
+
+	assert_expected_currency( $kimai_customer );
+
+	// Kimai's customer list leaves out the email, so the full record is read.
+	$full_customer = kimai_read( KIMAI_CUSTOMERS_PATH . '/' . (int) $kimai_customer['id'] );
+	$payload       = build_customer_payload( $kimai_customer, null );
+
+	if ( '' !== (string) ( $full_customer['email'] ?? '' ) ) {
+		$payload['email'] = $full_customer['email'];
+	}
+	if ( '' !== (string) ( $full_customer['phone'] ?? '' ) ) {
+		$payload['phone'] = $full_customer['phone'];
+	}
+
+	$customer = create_shelf_record( $records['customers'], '/customers', $payload, $execute );
+
+	return $customer;
+}
+
+/**
+ * Finds the InvoiceShelf project for a Kimai project, creating it when missing.
+ *
+ * A new project carries the Kimai number, color and default rate.
+ *
+ * @since 1.0.0
+ *
+ * @param array $records        InvoiceShelf customers, projects and tasks.
+ * @param array $kimai_project  A Kimai project.
+ * @param array $customer       The InvoiceShelf customer it belongs to.
+ * @param bool  $execute        Whether to write.
+ * @return array|null Null when the name matches more than one project.
+ */
+function find_or_create_project( array &$records, array $kimai_project, array $customer, bool $execute ): ?array {
+	$projects = records_named( filter_by( $records['projects'], 'customer_id', (int) $customer['id'] ), $kimai_project['name'] );
+
+	if ( count( $projects ) > 1 ) {
+		return null;
+	}
+
+	if ( array() !== $projects ) {
+		return $projects[0];
+	}
+
+	$project_payload = build_project_payload(
+		array(
+			'name'        => $kimai_project['name'],
+			'code'        => $kimai_project['number'] ?? '',
+			'colour'      => $kimai_project['color'] ?? '',
+			'hourly_rate' => kimai_default_hourly_rate( $kimai_project ),
+			'is_active'   => true,
+		),
+		(int) $customer['id']
+	);
+	$project         = create_shelf_record( $records['projects'], '/tasks-projects/projects', $project_payload, $execute );
+
+	return $project;
 }
 
 /**
