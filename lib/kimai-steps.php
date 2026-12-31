@@ -8,8 +8,7 @@
  * @package HarvestInvoiceShelfMigration
  */
 
-const KIMAI_WALL_CLOCK_LENGTH = 19; // The length of YYYY-MM-DDTHH:MM:SS.
-const KIMAI_WALL_CLOCK_ZONE   = '+00:00';
+const KIMAI_DATE_LENGTH = 10; // The length of YYYY-MM-DD.
 
 const KIMAI_USER_RATE_PREFERENCE = 'hourly_rate';
 const KIMAI_VISIBILITY_VISIBLE   = 1;
@@ -196,6 +195,9 @@ function find_or_create_customer( array &$records, array $kimai_customer, bool $
 	$full_customer = kimai_read( KIMAI_CUSTOMERS_PATH . '/' . (int) $kimai_customer['id'] );
 	$payload       = build_customer_payload( $kimai_customer, null );
 
+	// Without a currency, InvoiceShelf asks for an exchange rate on every invoice.
+	$payload['currency_id'] = find_customer_currency_id( $full_customer );
+
 	if ( '' !== (string) ( $full_customer['email'] ?? '' ) ) {
 		$payload['email'] = $full_customer['email'];
 	}
@@ -206,6 +208,72 @@ function find_or_create_customer( array &$records, array $kimai_customer, bool $
 	$customer = create_shelf_record( $records['customers'], '/customers', $payload, $execute );
 
 	return $customer;
+}
+
+/**
+ * Picks the InvoiceShelf currency for a new customer.
+ *
+ * The currency on the Kimai customer is used when InvoiceShelf has it. Otherwise
+ * the company-wide currency is used.
+ *
+ * @since 1.0.0
+ *
+ * @param array $kimai_customer The full Kimai customer record.
+ * @return int The InvoiceShelf currency id.
+ */
+function find_customer_currency_id( array $kimai_customer ): int {
+	$code        = (string) ( $kimai_customer['currency'] ?? '' );
+	$currency_id = '' !== $code ? find_invoiceshelf_currency_id( $code ) : null;
+
+	if ( null === $currency_id ) {
+		$currency_id = find_company_currency_id();
+	}
+
+	return $currency_id;
+}
+
+/**
+ * Finds InvoiceShelf's id for a currency code.
+ *
+ * @since 1.0.0
+ *
+ * @param string $code The currency code, such as USD.
+ * @return int|null Null when InvoiceShelf has no currency with that code.
+ */
+function find_invoiceshelf_currency_id( string $code ): ?int {
+	$response   = invoiceshelf_request( 'GET', '/currencies' );
+	$currencies = $response['data'] ?? $response;
+
+	foreach ( $currencies as $currency ) {
+		if ( 0 === strcasecmp( (string) ( $currency['code'] ?? '' ), $code ) ) {
+			return (int) $currency['id'];
+		}
+	}
+
+	return null;
+}
+
+/**
+ * Reads the company-wide currency setting from InvoiceShelf.
+ *
+ * Stops when the setting cannot be read, so a customer is never created with no
+ * currency.
+ *
+ * @since 1.0.0
+ *
+ * @param void
+ * @return int The InvoiceShelf currency id.
+ */
+function find_company_currency_id(): int {
+	$query    = http_build_query( array( 'settings' => array( 'currency' ) ) );
+	$response = invoiceshelf_request( 'GET', '/company/settings?' . $query );
+
+	if ( empty( $response['currency'] ) ) {
+		fail( __FUNCTION__, 'InvoiceShelf did not return the company currency setting.' );
+	}
+
+	$currency_id = (int) $response['currency'];
+	return $currency_id;
 }
 
 /**
@@ -412,9 +480,8 @@ function build_kimai_task_payload( array $timesheet, int $project_id, int $custo
 /**
  * Builds the body for a time entry from a Kimai timesheet.
  *
- * The clock times are kept as they were on the wall, and are labeled as UTC.
- * InvoiceShelf reads an entry's day in UTC, so a late evening entry would
- * otherwise land on the next day's invoice line.
+ * Only the date and the duration are sent. Kimai's clock times are left out,
+ * because they are not real when time is entered as a duration.
  *
  * @since 1.0.0
  *
@@ -425,8 +492,7 @@ function build_kimai_task_payload( array $timesheet, int $project_id, int $custo
 function build_kimai_entry_payload( array $timesheet, int $task_id ): array {
 	$payload = array(
 		'task_id'          => $task_id,
-		'started_at'       => substr( $timesheet['begin'], 0, KIMAI_WALL_CLOCK_LENGTH ) . KIMAI_WALL_CLOCK_ZONE,
-		'ended_at'         => substr( $timesheet['end'], 0, KIMAI_WALL_CLOCK_LENGTH ) . KIMAI_WALL_CLOCK_ZONE,
+		'started_at'       => substr( $timesheet['begin'], 0, KIMAI_DATE_LENGTH ),
 		'duration_minutes' => (int) round( $timesheet['duration'] / 60 ),
 		'description'      => $timesheet['description'] ?? null,
 		'billable'         => (bool) $timesheet['billable'],
