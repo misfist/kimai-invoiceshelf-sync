@@ -1,5 +1,5 @@
 {
-	"description": "Adhoc import of Kimai data into InvoiceShelf.",
+	"description": "Scripts to sync Kimai data into InvoiceShelf.",
 	"type": "project",
 	"require": {
 		"php": ">=8.1",
