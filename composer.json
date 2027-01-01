@@ -10,11 +10,9 @@
 		"files": [
 			"lib/config.php",
 			"lib/state.php",
-			"lib/harvest.php",
 			"lib/invoiceshelf.php",
 			"lib/mapping.php",
 			"lib/helpers.php",
-			"lib/steps.php",
 			"lib/kimai.php",
 			"lib/kimai-steps.php",
 			"lib/kimai-push.php",
