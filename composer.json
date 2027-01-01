@@ -1,5 +1,5 @@
 {
-	"description": "One-time import of Harvest data into InvoiceShelf.",
+	"description": "Adhoc import of Kimai data into InvoiceShelf.",
 	"type": "project",
 	"require": {
 		"php": ">=8.1",
